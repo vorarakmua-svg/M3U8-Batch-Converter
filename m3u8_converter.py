@@ -4,6 +4,7 @@ import os
 import subprocess
 import json
 import shutil
+import threading
 from tqdm import tqdm
 from colorama import init, Fore, Style
 
@@ -97,26 +98,44 @@ def run_ffmpeg_with_progress(cmd_list, pbar):
             universal_newlines=True
         )
         
-        # Read stderr for error messages (ffmpeg outputs to stderr for progress)
+        # Read stdout for progress updates (pipe:1 writes to stdout)
+        progress_lines = []
         stderr_lines = []
+        stderr_lock = threading.Lock()
+        
+        def read_stderr():
+            """Read stderr in a separate thread"""
+            try:
+                for line in process.stderr:
+                    with stderr_lock:
+                        stderr_lines.append(line)
+            except:
+                pass
+        
+        # Start stderr reader thread
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        stderr_thread.start()
+        
+        # Read stdout for progress updates
         while True:
-            line = process.stderr.readline()
+            line = process.stdout.readline()
             if not line:
                 break
             
-            stderr_lines.append(line)
+            progress_lines.append(line)
             
             # Parse progress: look for out_time_ms=...
             if "out_time_ms=" in line:
                 try:
                     # Extract the milliseconds value
-                    time_str = line.split("out_time_ms=")[1].split()[0]
+                    time_str = line.split("out_time_ms=")[1].strip()
                     time_ms = float(time_str)
-                    # Convert milliseconds to seconds
+                    # Convert microseconds to seconds
                     time_seconds = time_ms / 1_000_000
                     # Update progress bar
-                    pbar.n = time_seconds
-                    pbar.refresh()
+                    if time_seconds <= pbar.total:
+                        pbar.n = time_seconds
+                        pbar.refresh()
                 except (ValueError, IndexError):
                     # If parsing fails, continue
                     pass
@@ -124,12 +143,15 @@ def run_ffmpeg_with_progress(cmd_list, pbar):
         # Wait for process to complete
         process.wait()
         
-        # Get remaining stderr output
-        remaining_stderr = process.stderr.read()
-        if remaining_stderr:
-            stderr_lines.append(remaining_stderr)
+        # Wait a bit for stderr thread to finish
+        stderr_thread.join(timeout=1.0)
         
         stderr_output = ''.join(stderr_lines)
+        
+        # Ensure progress bar shows completion
+        if pbar.n < pbar.total:
+            pbar.n = pbar.total
+            pbar.refresh()
         
         # Check return code
         if process.returncode == 0:
@@ -185,10 +207,17 @@ def convert_m3u8_to_mp4(input_file, output_file):
     
     if success:
         pbar.close()
-        print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (Fast Copy).")
-        return True
-    
-    print(f"{Fore.YELLOW}⚠ Fast copy failed for {Fore.MAGENTA}{file_name}{Fore.YELLOW}. Reason: {stderr[:100]}... Attempting GPU re-encode...")
+        # Verify output file was created and has content
+        if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (Fast Copy).")
+            return True
+        else:
+            print(f"{Fore.YELLOW}⚠ Output file is empty. Attempting GPU re-encode...")
+    else:
+        # Print error details (limit to first 200 chars)
+        error_preview = stderr[:200].replace('\n', ' ').replace('\r', ' ')
+        print(f"{Fore.YELLOW}⚠ Fast copy failed for {Fore.MAGENTA}{file_name}{Fore.YELLOW}.")
+        print(f"{Fore.YELLOW}  Error: {error_preview}... Attempting GPU re-encode...")
     
     # Reset progress bar for next attempt
     pbar.n = 0
@@ -212,10 +241,16 @@ def convert_m3u8_to_mp4(input_file, output_file):
     
     if success:
         pbar.close()
-        print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (GPU Re-encode).")
-        return True
-    
-    print(f"{Fore.YELLOW}⚠ GPU encoding failed for {Fore.MAGENTA}{file_name}{Fore.YELLOW}. Reason: {stderr[:100]}... Attempting CPU re-encode (this will be slow)...")
+        # Verify output file was created and has content
+        if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (GPU Re-encode).")
+            return True
+        else:
+            print(f"{Fore.YELLOW}⚠ Output file is empty. Attempting CPU re-encode...")
+    else:
+        error_preview = stderr[:200].replace('\n', ' ').replace('\r', ' ')
+        print(f"{Fore.YELLOW}⚠ GPU encoding failed for {Fore.MAGENTA}{file_name}{Fore.YELLOW}.")
+        print(f"{Fore.YELLOW}  Error: {error_preview}... Attempting CPU re-encode...")
     
     # Reset progress bar for next attempt
     pbar.n = 0
@@ -239,10 +274,19 @@ def convert_m3u8_to_mp4(input_file, output_file):
     pbar.close()
     
     if success:
-        print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (CPU Re-encode).")
-        return True
+        # Verify output file was created and has content
+        if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            print(f"{Fore.GREEN}✓ Successfully converted {Fore.MAGENTA}{file_name}{Fore.GREEN} (CPU Re-encode).")
+            return True
+        else:
+            error_preview = stderr[:200].replace('\n', ' ').replace('\r', ' ')
+            print(f"{Fore.RED}✗ ERROR: Failed to convert {Fore.MAGENTA}{file_name}{Fore.RED} after 3 attempts.")
+            print(f"{Fore.RED}  Output file is empty. Error: {error_preview}")
+            return False
     else:
-        print(f"{Fore.RED}✗ ERROR: Failed to convert {Fore.MAGENTA}{file_name}{Fore.RED} after 3 attempts. Final error: {stderr[:200]}")
+        error_preview = stderr[:200].replace('\n', ' ').replace('\r', ' ')
+        print(f"{Fore.RED}✗ ERROR: Failed to convert {Fore.MAGENTA}{file_name}{Fore.RED} after 3 attempts.")
+        print(f"{Fore.RED}  Final error: {error_preview}")
         return False
 
 
